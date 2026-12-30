@@ -20,6 +20,7 @@ change them without any corpus entry failing.
 
 from __future__ import annotations
 
+import logging
 from typing import cast
 
 import pytest
@@ -104,6 +105,64 @@ def test_admitted_statements_render_without_comments() -> None:
     assert result.rendered_sql is not None
     assert "/*" not in result.rendered_sql
     assert "DROP TABLE" not in result.rendered_sql
+
+
+@pytest.mark.parametrize("dialect", ["postgresql", "sqlite"])
+@pytest.mark.parametrize(
+    "fragment",
+    [
+        "(SELECT 1)",
+        "1 FROM unexpected_table",
+        "1; SELECT 2",
+        "unexpected_function(1)",
+        "unexpected_column",
+        "CAST('pg_authid' AS regclass)",
+        "*",
+        "(",
+    ],
+)
+def test_render_rejects_new_sql_structure(dialect: SupportedSQLDialectName, fragment: str) -> None:
+    # Model a generator emitting a single opaque value as SQL syntax.
+    root = exp.Select(expressions=[exp.var(fragment)])
+    with pytest.raises(AnalyticsSqlError) as error:
+        render(root, dialect=dialect)
+    assert error.value.code == ErrorCode.UNSUPPORTED_SYNTAX
+    assert fragment not in error.value.message
+
+
+@pytest.mark.parametrize("dialect", ["postgresql", "sqlite"])
+@pytest.mark.parametrize(
+    "original,generated",
+    [
+        ("SELECT id FROM projects", "SELECT name FROM projects"),
+        ("SELECT 1 WHERE FALSE", "SELECT 1"),
+        ("SELECT 1 LIMIT 5", "SELECT 1"),
+        ("SELECT 1 LIMIT 5", "SELECT 1 LIMIT 50"),
+        ("SELECT 1 LIMIT 5", "SELECT 1 LIMIT 5 + 999999"),
+        ("SELECT COUNT(*) HAVING FALSE", "SELECT COUNT(*)"),
+        ("SELECT 1 FROM projects JOIN traces ON TRUE", "SELECT 1 FROM projects, traces"),
+    ],
+)
+def test_render_refuses_changed_references_and_bounds(
+    dialect: SupportedSQLDialectName,
+    original: str,
+    generated: str,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    root = parse_sql(original, dialect=dialect)
+
+    def generate_changed_sql(self: exp.Select, **kwargs: object) -> str:
+        return generated
+
+    monkeypatch.setattr(exp.Select, "sql", generate_changed_sql)
+    with pytest.raises(AnalyticsSqlError) as error:
+        render(root, dialect=dialect)
+    assert error.value.code is ErrorCode.UNSUPPORTED_SYNTAX
+    assert any(
+        record.levelno == logging.ERROR and "failed verification" in record.getMessage()
+        for record in caplog.records
+    )
 
 
 def test_parser_contract() -> None:
@@ -724,14 +783,6 @@ class TestLossyShapesAreRefused:
         assert result.outcome is AdmissionOutcome.UNSUPPORTED_SYNTAX
         assert "PERCENT" in result.detail
 
-    def test_hex_literals_are_refused(self) -> None:
-        """`0x1f` and `x'1f'` collapse to one node, so an integer written in hex
-        would execute as a blob. Refuses the blob spelling too, deliberately."""
-        result = self._admit("SELECT id FROM spans WHERE id = 0x1f")
-
-        assert result.outcome is AdmissionOutcome.UNSUPPORTED_SYNTAX
-        assert "decimal" in result.detail
-
     @pytest.mark.parametrize(
         "sql",
         [
@@ -1273,15 +1324,6 @@ class TestStructuralPolicyIsDefaultDeny:
         result = try_parse_and_admit(sql, dialect="postgresql")
 
         assert result.outcome is AdmissionOutcome.COLUMN_NOT_ALLOWED
-
-    def test_a_lossy_shape_keeps_its_own_message(self) -> None:
-        """The structural policy runs after the lossy-shape checks, which name
-        the hazard and a spelling that works. Told only that `HexString` is not
-        in the grammar, a caller learns nothing."""
-        result = self._admit("SELECT id FROM spans WHERE id = 0x1f", "sqlite")
-
-        assert "decimal" in result.detail
-        assert "not part of the permitted grammar" not in result.detail
 
 
 class TestPhysicalColumnsWithForeignSources:

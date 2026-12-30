@@ -1955,6 +1955,29 @@ def test_sqlite_cast_datetime_becomes_datetime_function() -> None:
     assert "AS DATETIME" not in rendered.upper()
 
 
+def test_sqlite_cast_date_becomes_date_function() -> None:
+    ctx, rendered = _rewritten("SELECT CAST(start_time AS DATE) FROM spans", dialect="sqlite")
+    assert "sqlite_casts" in ctx.applied
+    assert "DATE(start_time)" in rendered
+
+
+@pytest.mark.parametrize(
+    "dialect,sql",
+    [
+        (
+            "postgresql",
+            "SELECT ROUND(AVG(EXTRACT(EPOCH FROM end_time - start_time)), 2) FROM spans",
+        ),
+        ("sqlite", "SELECT attributes -> 'llm' ->> 'model_name' FROM spans"),
+        ("sqlite", "SELECT * FROM ((SELECT id FROM spans LIMIT 5) LIMIT 3)"),
+    ],
+)
+def test_render_verification_accepts_syntax_the_generator_adds(
+    dialect: SupportedSQLDialectName, sql: str
+) -> None:
+    _rewritten(sql, dialect=dialect)
+
+
 def test_sqlite_timestamp_vs_unixepoch_wraps_the_column() -> None:
     ctx, rendered = _rewritten(
         "SELECT COUNT(*) FROM spans WHERE start_time < unixepoch('now')",

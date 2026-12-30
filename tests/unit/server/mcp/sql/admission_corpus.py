@@ -18,6 +18,47 @@ class AdmissionCase:
 
 CASES: tuple[AdmissionCase, ...] = (
     AdmissionCase(
+        sql="SELECT id FROM spans WHERE id = 0x1f",
+        expect=AdmissionOutcome.ADMIT,
+        note="SQLGlot parses a hex integer as its decimal value",
+        dialect="sqlite",
+    ),
+    AdmissionCase(
+        sql='SELECT EXTRACT("epoch (SELECT 1)" FROM start_time) FROM spans',
+        expect=AdmissionOutcome.UNSUPPORTED_SYNTAX,
+        note="a quoted EXTRACT field can become bare SQL when rendered",
+    ),
+    AdmissionCase(
+        sql="SELECT date_part('epoch (SELECT 1)', start_time) FROM spans",
+        expect=AdmissionOutcome.UNSUPPORTED_SYNTAX,
+        note="date_part normalizes its first argument to an EXTRACT field",
+    ),
+    AdmissionCase(
+        sql='SELECT CAST(1 AS VARCHAR("10 (SELECT 1)"))',
+        expect=AdmissionOutcome.UNSUPPORTED_SYNTAX,
+        note="a quoted type modifier can become bare SQL when rendered",
+    ),
+    AdmissionCase(
+        sql="SELECT CAST(1 AS NUMERIC(10, (SELECT 1)))",
+        expect=AdmissionOutcome.UNSUPPORTED_SYNTAX,
+        note="a type parameter must be an integer even when every child is allowed",
+    ),
+    AdmissionCase(
+        sql="SELECT INTERVAL '1 year, 2 months', INTERVAL '1 day, 02:00:00'",
+        expect=AdmissionOutcome.ADMIT,
+        note="PostgreSQL interval literals may separate their parts with commas",
+    ),
+    AdmissionCase(
+        sql="SELECT INTERVAL 1 + 2 DAY",
+        expect=AdmissionOutcome.UNSUPPORTED_SYNTAX,
+        note="the generator renders a non-literal duration as its first operand",
+    ),
+    AdmissionCase(
+        sql="SELECT EXTRACT('epoch' FROM INTERVAL '1 day 2 hours'), CAST(1 AS NUMERIC(10, 2))",
+        expect=AdmissionOutcome.ADMIT,
+        note="a quoted EXTRACT field, a multi-part interval and NUMERIC(10, 2) are admitted",
+    ),
+    AdmissionCase(
         sql="SELECT id FROM spans",
         expect=AdmissionOutcome.ADMIT,
         note="simple select against an allowlisted table",
