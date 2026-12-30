@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import logging
 import re
+from collections import Counter
 from collections.abc import Iterable
 from dataclasses import dataclass
 from difflib import get_close_matches
@@ -31,6 +33,8 @@ from phoenix.server.mcp.sql.normalize import (
     timestamp_column_names,
     unix_epoch_to_utc,
 )
+
+logger = logging.getLogger(__name__)
 
 
 class AdmissionOutcome(str, Enum):
@@ -86,7 +90,7 @@ _RECURSIVE_CTE_MESSAGE = (
 )
 
 
-def parse_sql(sql: str, *, dialect: SupportedSQLDialectName) -> exp.Expression:
+def _parse_statement(sql: str, *, dialect: SupportedSQLDialectName) -> exp.Expression:
     try:
         statements = parse(sql, read=sqlglot_read_dialect(dialect))
     except ParseError as exc:
@@ -120,10 +124,6 @@ def parse_sql(sql: str, *, dialect: SupportedSQLDialectName) -> exp.Expression:
             message=f"Only one SQL statement is supported ({len(statements)} found).",
         )
     root = statements[0]
-    return _finish_parse(root, dialect=dialect)
-
-
-def _finish_parse(root: Optional[exp.Expr], *, dialect: SupportedSQLDialectName) -> exp.Expression:
     if root is None or not isinstance(root, ALLOWED_ROOTS):
         raise AnalyticsSqlError(
             code=ErrorCode.UNSUPPORTED_SYNTAX,
@@ -137,6 +137,11 @@ def _finish_parse(root: Optional[exp.Expr], *, dialect: SupportedSQLDialectName)
                 "Simplify the statement, or split it into CTEs."
             ),
         )
+    return root
+
+
+def parse_sql(sql: str, *, dialect: SupportedSQLDialectName) -> exp.Expression:
+    root = _parse_statement(sql, dialect=dialect)
     repaired = _repair_lambda_json_accessor(root, dialect=dialect)
     repaired = _promote_lateral_table_references(repaired, dialect=dialect)
     repaired = _repair_row_constructor(repaired, dialect=dialect)
@@ -1177,21 +1182,6 @@ def _check_lossy_shapes(
     mismatch = set_operation_width_mismatch(root)
     if mismatch is not None:
         return AdmissionResult(AdmissionOutcome.UNSUPPORTED_SYNTAX, mismatch)
-    for literal in root.find_all(exp.HexString):
-        # The parse is lossy: `0x1f` and `x'1f'` are both valid SQLite, mean an
-        # integer and a blob respectively, and produce one identical node. So
-        # this refuses the blob spelling too, which is the price of not
-        # answering an integer comparison with a blob. Withdrawable once the
-        # tokenizer records which was written.
-        # Workaround for https://github.com/tobymao/sqlglot/issues/8075, which
-        # upstream closed as not planned.
-        del literal
-        return AdmissionResult(
-            AdmissionOutcome.UNSUPPORTED_SYNTAX,
-            "Hexadecimal literals are not supported: `0x1f` and `x'1f'` parse "
-            "identically here, so an integer written in hex would be executed as a "
-            "blob. Write the value in decimal.",
-        )
     return None
 
 
@@ -1377,6 +1367,36 @@ def _check_node_classes(root: exp.Expression) -> Optional[AdmissionResult]:
         message = _REFUSED_NODE_CLASSES.get(type(node))
         if message is not None:
             return AdmissionResult(AdmissionOutcome.UNSUPPORTED_SYNTAX, message)
+        # SQLGlot emits a Var's text verbatim, even one parsed from a quoted identifier.
+        if isinstance(node, exp.Var) and not re.fullmatch(r"[A-Za-z_][A-Za-z_0-9]*", node.name):
+            return AdmissionResult(
+                AdmissionOutcome.UNSUPPORTED_SYNTAX, "Expected a single SQL keyword."
+            )
+        if isinstance(node, exp.Extract) and not (
+            isinstance(node.this, (exp.Var, exp.Literal))
+            and re.fullmatch(r"[A-Za-z_]+", node.this.name)
+        ):
+            return AdmissionResult(
+                AdmissionOutcome.UNSUPPORTED_SYNTAX, "EXTRACT requires a single date field."
+            )
+        if isinstance(node, exp.DataTypeParam) and not (
+            isinstance(node.this, exp.Literal)
+            and not node.this.is_string
+            and re.fullmatch(r"[0-9]+", node.this.name)
+            and node.expression is None
+        ):
+            return AdmissionResult(
+                AdmissionOutcome.UNSUPPORTED_SYNTAX, "Type parameters must be integer literals."
+            )
+        # Generators read a non-literal duration as text, so INTERVAL 1 + 2 DAY
+        # would render as INTERVAL '1 DAY'.
+        if isinstance(node, exp.Interval) and not (
+            isinstance(node.this, exp.Literal)
+            and (node.args.get("unit") is None or isinstance(node.args["unit"], exp.Var))
+        ):
+            return AdmissionResult(
+                AdmissionOutcome.UNSUPPORTED_SYNTAX, "INTERVAL requires a literal duration."
+            )
         if isinstance(node, exp.Cast):
             refused = _refused_cast_target(node.to)
             if refused is not None:
@@ -3145,10 +3165,7 @@ def admit(
 
     failure = (
         _check_node_classes(root)
-        # Before the structural policy, which would otherwise answer these with
-        # its generic message. A caller told `HexString` is not in the grammar
-        # learns nothing; the lossy-shape refusals name the hazard and the
-        # spelling that works.
+        # Explain lossy shapes before the generic structural refusal.
         or _check_lossy_shapes(root, dialect=dialect)
         or _check_dialect_specific_syntax(root, dialect=dialect)
         or _check_structural_policy(root)
@@ -3169,21 +3186,120 @@ def admit(
     return root
 
 
+def _limit_count_expression(limit: exp.Expression) -> Optional[exp.Expression]:
+    """The numeric bound a LIMIT or FETCH clause states.
+
+    FETCH FIRST ROW ONLY has no count node; SQL's default is one row.
+    ``exp.Fetch`` is not a subclass of ``exp.Limit``.
+    """
+    if isinstance(limit, exp.Limit):
+        count = limit.expression
+        return count if isinstance(count, exp.Expression) else None
+    if isinstance(limit, exp.Fetch):
+        count = limit.args.get("count")
+        return count if isinstance(count, exp.Expression) else exp.Literal.number(1)
+    return None
+
+
+_SQLITE_CAST_FUNCTIONS = {
+    "DATE": "date",
+    "DATETIME": "datetime",
+    "TIMESTAMP": "datetime",
+    "TIMESTAMPTZ": "datetime",
+    "JSON": "json",
+    "JSONB": "json",
+    "TIME": "time",
+}
+
+
+def _sqlite_wraps_subquery(node: exp.Expr) -> bool:
+    """Whether SQLGlot's SQLite generator emits this subquery as SELECT * FROM (...)."""
+    if not isinstance(node, exp.Subquery):
+        return False
+    if isinstance(node.parent, exp.SetOperation):
+        return True
+    # Mirrors SQLiteGenerator.subquery_sql, which merges a subquery's modifiers
+    # into its query unless the query already has one of them.
+    query = node.this
+    return any(node.args.get(key) for key in ("order", "limit", "offset")) and any(
+        node.args.get(key) and query.args.get(key) for key in ("order", "limit", "offset", "with_")
+    )
+
+
+def _count_sql_operations(
+    root: exp.Expression, *, dialect: SupportedSQLDialectName
+) -> Counter[tuple[str, ...]]:
+    """Count references so an existing occurrence cannot mask a new one."""
+    operations: Counter[tuple[str, ...]] = Counter()
+    for node in root.walk():
+        if isinstance(node, exp.Column):
+            operations[("column", node.catalog, node.db, node.table, node.name)] += 1
+        elif isinstance(node, exp.Table):
+            operations[("table", node.catalog, node.db, node.name)] += 1
+        elif isinstance(node, (exp.Limit, exp.Fetch)):
+            # SQLite emits FETCH as LIMIT. Keep the outer bound distinct from subqueries.
+            count = _limit_count_expression(node)
+            scope = "outer" if node.parent is root else "inner"
+            bound = count.sql(dialect=sqlglot_read_dialect(dialect)) if count is not None else ""
+            operations[("limit", scope, bound)] += 1
+        elif dialect == "sqlite" and _sqlite_wraps_subquery(node):
+            operations[("select",)] += 1
+            operations[("star",)] += 1
+        elif isinstance(node, (exp.Concat, exp.DPipe)):
+            # The GraphQL node ID rewrite emits a binary Concat as the || operator.
+            operations[("concat",)] += 1
+        elif isinstance(node, exp.Join):
+            operations[("join", "on" if node.args.get("on") is not None else "no_on")] += 1
+        elif isinstance(
+            node,
+            (
+                exp.Select,
+                exp.SetOperation,
+                exp.CTE,
+                exp.DDL,
+                exp.DML,
+                exp.Into,
+                exp.Lock,
+                exp.Star,
+                exp.Where,
+                exp.Having,
+            ),
+        ):
+            operations[(node.key,)] += 1
+        elif isinstance(node, exp.Cast):
+            # Generators add casts to allowed types, as PostgreSQL does to the
+            # first argument of ROUND, so only casts admission refuses count.
+            if (refused := _refused_cast_target(node.to)) is not None:
+                operations[("cast", refused)] += 1
+            elif dialect == "sqlite" and (
+                function := _SQLITE_CAST_FUNCTIONS.get(_cast_type_name(node.to))
+            ):
+                operations[("function", function)] += 1
+        elif isinstance(node, exp.Func):
+            # Rewrites build anonymous calls that can parse as dedicated classes.
+            name = node.name.lower() if isinstance(node, exp.Anonymous) else node.sql_name().lower()
+            if dialect == "sqlite":
+                # Unrewritten trees rely on SQLGlot lowering these to calls;
+                # rewritten trees already contain the calls.
+                if isinstance(node, exp.JSONExtractScalar):
+                    name = "json_extract"
+                elif isinstance(node, exp.PercentileCont):
+                    name = "median"
+            operations[("function", name)] += 1
+    return operations
+
+
 def render(root: exp.Expression, *, dialect: SupportedSQLDialectName) -> str:
-    """Render the admitted tree, refusing rather than degrading.
+    """Render the tree for execution, refusing rather than degrading.
 
-    sqlglot warns and emits what it can when the target cannot express a node,
-    which is right for a transpiler -- partial output beats refusing to
-    translate -- and wrong here. This function authors the statement the engine
-    runs, so a clause dropped on the way out is a statement that was admitted
-    with one meaning and executed with another, and the caller is told nothing.
-
-    Raising instead turns every such case into an ordinary refusal, including
-    ones nobody has catalogued yet. What it does not catch is a node the
-    generator can express incorrectly; those are refused at admission.
+    SQLGlot otherwise emits what it can when the target cannot express a node,
+    and the engine would run a statement other than the one admitted. The
+    rendered SQL is reparsed and its statements, references, refused casts and
+    row limits compared with the tree, so generator output cannot add or drop
+    them.
     """
     try:
-        return root.sql(
+        rendered = root.sql(
             dialect=sqlglot_read_dialect(dialect),
             comments=False,
             unsupported_level=ErrorLevel.RAISE,
@@ -3196,6 +3312,33 @@ def render(root: exp.Expression, *, dialect: SupportedSQLDialectName) -> str:
             code=ErrorCode.UNSUPPORTED_SYNTAX,
             message=f"This statement cannot be expressed for {dialect}: {exc}",
         ) from exc
+
+    # Other input repairs could erase syntax added by the generator. The lambda
+    # repair only re-reads `column -> 'key'`, which generators emit inside calls
+    # for nested JSON paths.
+    try:
+        reparsed = _repair_lambda_json_accessor(
+            _parse_statement(rendered, dialect=dialect), dialect=dialect
+        )
+    except AnalyticsSqlError as exc:
+        raise AnalyticsSqlError(
+            code=ErrorCode.UNSUPPORTED_SYNTAX,
+            message="The rendered SQL could not be verified.",
+        ) from exc
+    expected = _count_sql_operations(root, dialect=dialect)
+    actual = _count_sql_operations(reparsed, dialect=dialect)
+    if actual != expected:
+        # The caller wrote an admitted query, so a mismatch is a Phoenix defect.
+        logger.error(
+            "analytics sql: rendered SQL failed verification - missing %s, added %s",
+            dict(expected - actual),
+            dict(actual - expected),
+        )
+        raise AnalyticsSqlError(
+            code=ErrorCode.UNSUPPORTED_SYNTAX,
+            message="The rendered SQL does not match the validated query.",
+        )
+    return rendered
 
 
 def admit_sql(
